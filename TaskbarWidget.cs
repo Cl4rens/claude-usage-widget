@@ -350,7 +350,7 @@ sealed class TaskbarWidget : NativeWindow, IDisposable
     WeatherSlot? _weather = LoadWeatherSlot();
     DateTime _lastUiaLookup, _lastUiaSeen = DateTime.Now;
     bool _uiaBusy;
-    static readonly TimeSpan UiaInterval = TimeSpan.FromSeconds(3);
+    static readonly TimeSpan UiaInterval = TimeSpan.FromSeconds(1);
     /// <summary>
     /// UI Automation can be blocked for a long time (e.g. while a full-screen game with anti-cheat
     /// runs) – then we keep the last measurement. Only if the taskbar is readable and the weather
@@ -380,7 +380,7 @@ sealed class TaskbarWidget : NativeWindow, IDisposable
 
     void RefreshWidgetsButtonAsync()
     {
-        // every 3 s: the weather button changes width with its text ("5°C Cloudy" → "3°C Clear")
+        // every second: the weather button changes width with its text ("5°C Cloudy" → "3°C Clear")
         if (_uiaBusy || DateTime.Now - _lastUiaLookup < UiaInterval) return;
         _uiaBusy = true;
         _lastUiaLookup = DateTime.Now;
@@ -413,26 +413,53 @@ sealed class TaskbarWidget : NativeWindow, IDisposable
 
     void OnWeatherMeasured(bool readable, Rectangle? found)
     {
-        WeatherSlot? slot = _weather;
         if (!readable) return; // taskbar not readable right now → keep what we know, however long it takes
-        if (found is { Width: > 0 } r)
+
+        int trayLeft = int.MinValue;
+        var tray = FindWindowEx(_taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+        if (tray != IntPtr.Zero && GetWindowRect(tray, out var tr)) trayLeft = tr.Left;
+
+        WeatherSlot? slot;
+        if (found is { Width: > 0 } r && trayLeft != int.MinValue && r.Right - trayLeft <= 2 && trayLeft - r.Right < 80 * _scale)
         {
+            // plausible: the weather button sits right next to the tray
             _lastUiaSeen = DateTime.Now;
-            var tray = FindWindowEx(_taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
-            if (tray == IntPtr.Zero || !GetWindowRect(tray, out var tr)) return;
-            int gap = tr.Left - r.Right;
-            // only when it sits right next to the tray (with a centred taskbar it's on the far left)
-            slot = gap >= -2 && gap < 80 * _scale ? new WeatherSlot(Math.Max(0, gap), r.Width, _scale) : null;
+            slot = new WeatherSlot(Math.Max(0, trayLeft - r.Right), r.Width, _scale);
         }
         else if (DateTime.Now - _lastUiaSeen < WeatherGoneAfter)
-            return; // readable but no weather button – wait a minute before believing it
-
-        else slot = null; // taskbar readable and no weather button for a minute → switched off
+        {
+            // Not found, or an implausible snapshot taken while tray / weather were being re-laid out
+            // (icons added, animations): keep what we know. Jumping on one odd measurement is exactly
+            // what put us on top of the weather button.
+            if (found != null) LogPosition($"ignored odd measurement: weather {found.Value.Left}-{found.Value.Right}, tray {trayLeft}");
+            return;
+        }
+        else slot = null; // readable, but no weather button next to the tray for a whole minute → off / elsewhere
 
         if (slot == _weather) return;
+        LogPosition($"weather slot {Describe(_weather)} -> {Describe(slot)} (weather {(found is { } f ? $"{f.Left}-{f.Right}" : "none")}, tray {trayLeft})");
         _weather = slot;
         SaveWeatherSlot(slot);
         if (_visible) EnsureAttached();
+
+        static string Describe(WeatherSlot? w) => w == null ? "none" : $"gap {w.Gap} width {w.Width}";
+    }
+
+    // ---- small position log (last 200 lines) – helps to understand rare layout glitches
+
+    static string PositionLogFile => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClaudeUsageWidget", "position.log");
+
+    static void LogPosition(string line)
+    {
+        try
+        {
+            var lines = File.Exists(PositionLogFile) ? File.ReadAllLines(PositionLogFile).TakeLast(199).ToList() : new List<string>();
+            lines.Add($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {line}");
+            Directory.CreateDirectory(Path.GetDirectoryName(PositionLogFile)!);
+            File.WriteAllLines(PositionLogFile, lines);
+        }
+        catch { }
     }
 
     void EnsureAttached()
